@@ -1,0 +1,183 @@
+name: Publish personal package
+
+# FORK (robert-flo): publica UN paquete del anillo personal en
+# robert-flo/omarchy-personal-repo (gh-pages) de forma INCREMENTAL.
+#
+# Diferencia con release-personal.yml (que sigue siendo la via para el par
+# omarchy/omarchy-settings y las republicaciones completas):
+#   - no rebasea personal sobre upstream ni pinea el par lockstep;
+#   - NO borra stable/: parte de la base ya publicada y solo repo-add el
+#     paquete indicado, asi el resto de paquetes sigue servido;
+#   - bin/publish-artifact ya garantiza que un canal solo avanza versiones
+#     (si el canal sirve la misma version o una mayor, no publica nada).
+#
+# Usa los mismos secretos (GPG_PRIVATE_KEY, GPG_PASSPHRASE, SSH_DEPLOY_KEY)
+# y el mismo lock que release-personal para no pisarse con una republicacion.
+#
+# Solo se dispara desde la rama personal:
+#   gh workflow run publish-personal-package.yml --ref personal \
+#     -f package=ravn-webapps
+
+on:
+  workflow_dispatch:
+    inputs:
+      package:
+        description: "Directorio en pkgbuilds/ (ej. ravn-webapps)"
+        required: true
+      arch:
+        description: "Arquitectura a construir y publicar"
+        required: true
+        default: x86_64
+        type: choice
+        options:
+          - x86_64
+          - aarch64
+      dry_run:
+        description: "true = construir, firmar y validar en un arbol local sin pushear"
+        type: boolean
+        required: false
+        default: false
+
+permissions:
+  contents: read
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    concurrency:
+      group: release-personal
+      cancel-in-progress: false
+    steps:
+      - name: "Guard de rama (solo personal)"
+        if: ${{ github.ref != 'refs/heads/personal' }}
+        run: |
+          echo "FORK ABORT: publish-personal-package.yml debe dispararse SOLO desde la rama personal"
+          echo "  github.ref actual: ${{ github.ref }}"
+          exit 1
+
+      - name: Checkout pkgs (fork omarchy-pkgs, rama personal)
+        uses: actions/checkout@v4
+        with:
+          repository: robert-flo/omarchy-pkgs
+          ref: personal
+          path: pkgs
+
+      - name: Checkout publicacion (gh-pages del repo personal)
+        uses: actions/checkout@v4
+        with:
+          repository: robert-flo/omarchy-personal-repo
+          ref: gh-pages
+          path: repo
+          ssh-key: ${{ secrets.SSH_DEPLOY_KEY }}
+
+      - name: Configura git
+        run: |
+          git config --global user.name "omarchy-personal[bot]"
+          git config --global user.email "omarchy-personal@users.noreply.github.com"
+
+      - name: Verifica la receta
+        run: |
+          set -euo pipefail
+          cd "$GITHUB_WORKSPACE/pkgs"
+          [[ -d "pkgbuilds/$PACKAGE" && -f "pkgbuilds/$PACKAGE/PKGBUILD" ]] || {
+            echo "FORK FAIL: no existe pkgbuilds/$PACKAGE"; exit 1; }
+          jq -e '.personal == true' "pkgbuilds/$PACKAGE/.omarchy/package.json" >/dev/null || {
+            echo "FORK FAIL: pkgbuilds/$PACKAGE no esta marcado \"personal\": true"; exit 1; }
+          grep -nE '^pkgver=|^pkgrel=' "pkgbuilds/$PACKAGE/PKGBUILD"
+        env:
+          PACKAGE: ${{ inputs.package }}
+
+      - name: Build (stable, un solo paquete)
+        run: |
+          set -euo pipefail
+          cd "$GITHUB_WORKSPACE/pkgs"
+          bin/build --mirror stable --arch "$ARCH" --package "$PACKAGE"
+          ls -1 "build-output/stable/$ARCH/"
+        env:
+          ARCH: ${{ inputs.arch }}
+          PACKAGE: ${{ inputs.package }}
+
+      - name: Firmar y actualizar db (bin/publish-artifact, remote local)
+        run: |
+          set -euo pipefail
+          cd "$GITHUB_WORKSPACE/pkgs"
+          shopt -s nullglob
+          files=(build-output/stable/"$ARCH"/"$PACKAGE"-*.pkg.tar.zst)
+          (( ${#files[@]} )) || { echo "FORK FAIL: bin/build no dejo paquetes"; exit 1; }
+          # Igual que release-personal: el artefacto se firma con la clave del
+          # canal y repo-add solo reemplaza la entrada de este pkgname.
+          docker run --rm --user root \
+            -e GPG_PRIVATE_KEY -e GPG_PASSPHRASE \
+            -v "$PWD:/w:ro" -v "$GITHUB_WORKSPACE/repo:/repo" -w /w \
+            "omarchy-pkg-builder:latest-$ARCH-stable" \
+            bin/publish-artifact --remote /repo --mirror stable --arch "$ARCH" "${files[@]}"
+          sudo chown -R "$(id -u):$(id -g)" "$GITHUB_WORKSPACE/repo"
+          ls -la "$GITHUB_WORKSPACE/repo/stable/$ARCH/"
+        env:
+          ARCH: ${{ inputs.arch }}
+          PACKAGE: ${{ inputs.package }}
+          GPG_PRIVATE_KEY: ${{ secrets.GPG_PRIVATE_KEY }}
+          GPG_PASSPHRASE: ${{ secrets.GPG_PASSPHRASE }}
+
+      - name: Publicar a gh-pages (db como copias + firmas)
+        if: ${{ !inputs.dry_run }}
+        run: |
+          set -euo pipefail
+          cd "$GITHUB_WORKSPACE/repo"
+          # GitHub Pages no sirve symlinks: resuelve omarchy.db/omarchy.files.
+          for f in "stable/$ARCH/omarchy.db" "stable/$ARCH/omarchy.files"; do
+            if [[ -L "$f" ]]; then
+              rl="$(readlink "$f")"
+              rm -f "$f"
+              cp -L "$(dirname "$f")/$rl" "$f"
+            fi
+          done
+          gpg --batch --import <<<"$GPG_PRIVATE_KEY"
+          gpg --batch --yes --detach-sign --armor --output "stable/$ARCH/omarchy.db.sig" "stable/$ARCH/omarchy.db"
+          gpg --batch --yes --detach-sign --armor --output "stable/$ARCH/omarchy.files.sig" "stable/$ARCH/omarchy.files"
+          # pacman toma el nombre de la db de la SECCION ([omarchy-personal]).
+          for base in omarchy-personal; do
+            cp "stable/$ARCH/omarchy.db" "stable/$ARCH/$base.db"
+            cp "stable/$ARCH/omarchy.files" "stable/$ARCH/$base.files"
+            gpg --batch --yes --detach-sign --armor --output "stable/$ARCH/$base.db.sig" "stable/$ARCH/$base.db"
+            gpg --batch --yes --detach-sign --armor --output "stable/$ARCH/$base.files.sig" "stable/$ARCH/$base.files"
+          done
+          git add -A
+          if git diff --cached --quiet; then
+            echo "Sin cambios para publicar (el canal ya servia esta version)."
+            exit 0
+          fi
+          PKGVER="$(awk -F= '/^pkgver=/{v=$2} /^pkgrel=/{r=$2} END{print v"-"r}' \
+            "$GITHUB_WORKSPACE/pkgs/pkgbuilds/$PACKAGE/PKGBUILD")"
+          git commit -m "publish: $PACKAGE $PKGVER"
+          git push origin gh-pages
+        env:
+          ARCH: ${{ inputs.arch }}
+          PACKAGE: ${{ inputs.package }}
+          GPG_PRIVATE_KEY: ${{ secrets.GPG_PRIVATE_KEY }}
+
+      - name: Validar publicacion en GitHub Pages
+        if: ${{ !inputs.dry_run }}
+        run: |
+          set -euo pipefail
+          base="https://robert-flo.github.io/omarchy-personal-repo/stable/$ARCH"
+          PKGVER="$(awk -F= '/^pkgver=/{v=$2} /^pkgrel=/{r=$2} END{print v"-"r}' \
+            "$GITHUB_WORKSPACE/pkgs/pkgbuilds/$PACKAGE/PKGBUILD")"
+          PKGARCH="$(awk -F= '/^arch=/{print $2}' "$GITHUB_WORKSPACE/pkgs/pkgbuilds/$PACKAGE/PKGBUILD" | tr -d "()'\"" | awk '{print $1}')"
+          file="$PACKAGE-$PKGVER-$PKGARCH.pkg.tar.zst"
+          echo "Esperando $file y bases de datos..."
+          for i in $(seq 1 60); do
+            if curl -fsSIL "$base/$file" >/dev/null 2>&1 \
+              && curl -fsSIL "$base/omarchy-personal.db" >/dev/null 2>&1 \
+              && curl -fsSIL "$base/omarchy-personal.db.sig" >/dev/null 2>&1; then
+              echo "OK: $file servido"
+              exit 0
+            fi
+            echo "esperando Pages ($i)..."
+            sleep 20
+          done
+          echo "FORK FAIL: la publicacion no aparece en GitHub Pages"
+          exit 1
+        env:
+          ARCH: ${{ inputs.arch }}
+          PACKAGE: ${{ inputs.package }}
